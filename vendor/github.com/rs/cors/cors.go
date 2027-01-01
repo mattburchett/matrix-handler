@@ -24,15 +24,18 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/rs/cors/internal"
 )
 
-var headerVaryOrigin = []string{"Origin"}
-var headerOriginAll = []string{"*"}
-var headerTrue = []string{"true"}
+var (
+	headerVaryOrigin = []string{"Origin"}
+	headerOriginAll  = []string{"*"}
+	headerTrue       = []string{"true"}
+)
 
 // Options is a configuration container to setup the CORS middleware.
 type Options struct {
@@ -68,7 +71,7 @@ type Options struct {
 	// AllowedHeaders is list of non simple headers the client is allowed to use with
 	// cross-domain requests.
 	// If the special "*" value is present in the list, all headers will be allowed.
-	// Default value is [].
+	// Default value is ["Accept", "Content-Type", "X-Requested-With"].
 	AllowedHeaders []string
 	// ExposedHeaders indicates which headers are safe to expose to the API of a CORS
 	// API specification
@@ -99,7 +102,7 @@ type Options struct {
 
 // Logger generic interface for logger
 type Logger interface {
-	Printf(string, ...interface{})
+	Printf(string, ...any)
 }
 
 // Cors http handler
@@ -178,9 +181,9 @@ func New(options Options) *Cors {
 				c.allowedOrigins = nil
 				c.allowedWOrigins = nil
 				break
-			} else if i := strings.IndexByte(origin, '*'); i >= 0 {
+			} else if prefix, suffix, ok := strings.Cut(origin, "*"); ok {
 				// Split the origin in two: start and end string without the *
-				w := wildcard{origin[0:i], origin[i+1:]}
+				w := wildcard{prefix, suffix}
 				c.allowedWOrigins = append(c.allowedWOrigins, w)
 			} else {
 				c.allowedOrigins = append(c.allowedOrigins, origin)
@@ -198,12 +201,9 @@ func New(options Options) *Cors {
 	} else {
 		normalized := convert(options.AllowedHeaders, strings.ToLower)
 		c.allowedHeaders = internal.NewSortedSet(normalized...)
-		for _, h := range options.AllowedHeaders {
-			if h == "*" {
-				c.allowedHeadersAll = true
-				c.allowedHeaders = internal.SortedSet{}
-				break
-			}
+		if slices.Contains(options.AllowedHeaders, "*") {
+			c.allowedHeadersAll = true
+			c.allowedHeaders = internal.SortedSet{}
 		}
 	}
 
@@ -271,7 +271,7 @@ func AllowAll() *Cors {
 // as necessary.
 func (c *Cors) Handler(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+		if isPreflightRequest(r) {
 			c.logf("Handler: Preflight request")
 			c.handlePreflight(w, r)
 			// Preflight requests are standalone and should stop the chain as some other
@@ -293,7 +293,7 @@ func (c *Cors) Handler(h http.Handler) http.Handler {
 
 // HandlerFunc provides Martini compatible handler
 func (c *Cors) HandlerFunc(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+	if isPreflightRequest(r) {
 		c.logf("HandlerFunc: Preflight request")
 		c.handlePreflight(w, r)
 
@@ -306,7 +306,7 @@ func (c *Cors) HandlerFunc(w http.ResponseWriter, r *http.Request) {
 
 // Negroni compatible interface
 func (c *Cors) ServeHTTP(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+	if isPreflightRequest(r) {
 		c.logf("ServeHTTP: Preflight request")
 		c.handlePreflight(w, r)
 		// Preflight requests are standalone and should stop the chain as some other
@@ -325,15 +325,22 @@ func (c *Cors) ServeHTTP(w http.ResponseWriter, r *http.Request, next http.Handl
 	}
 }
 
+// isPreflightRequest reports whether r is a CORS-preflight request as
+// defined by the Fetch standard: an OPTIONS request carrying both an
+// Origin header and an Access-Control-Request-Method header. An OPTIONS
+// request without an Origin header is an actual request, even if it
+// carries Access-Control-Request-Method, and must reach the next handler.
+func isPreflightRequest(r *http.Request) bool {
+	return r.Method == http.MethodOptions &&
+		r.Header.Get("Origin") != "" &&
+		r.Header.Get("Access-Control-Request-Method") != ""
+}
+
 // handlePreflight handles pre-flight CORS requests
 func (c *Cors) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	headers := w.Header()
 	origin := r.Header.Get("Origin")
 
-	if r.Method != http.MethodOptions {
-		c.logf("  Preflight aborted: %s!=OPTIONS", r.Method)
-		return
-	}
 	// Always set Vary headers
 	// see https://github.com/rs/cors/issues/10,
 	//     https://github.com/rs/cors/commit/dbdca4d95feaa7511a46e6f1efb3b3aa505bc43f#commitcomment-12352001
@@ -379,10 +386,13 @@ func (c *Cors) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	// Spec says: Since the list of methods can be unbounded, simply returning the method indicated
 	// by Access-Control-Request-Method (if supported) can be enough
 	headers["Access-Control-Allow-Methods"] = r.Header["Access-Control-Request-Method"]
-	if found && len(reqHeaders[0]) > 0 {
-		// Spec says: Since the list of headers can be unbounded, simply returning supported headers
-		// from Access-Control-Request-Headers can be enough
-		headers["Access-Control-Allow-Headers"] = reqHeaders
+	for _, reqHeader := range reqHeaders {
+		if reqHeader != "" {
+			// Spec says: Since the list of headers can be unbounded, simply returning supported headers
+			// from Access-Control-Request-Headers can be enough
+			headers["Access-Control-Allow-Headers"] = reqHeaders
+			break
+		}
 	}
 	if c.allowCredentials {
 		headers["Access-Control-Allow-Credentials"] = headerTrue
@@ -444,13 +454,18 @@ func (c *Cors) handleActualRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 // convenience method. checks if a logger is set.
-func (c *Cors) logf(format string, a ...interface{}) {
+func (c *Cors) logf(format string, a ...any) {
 	if c.Log != nil {
 		c.Log.Printf(format, a...)
 	}
 }
 
-// check the Origin of a request. No origin at all is also allowed.
+// check the Origin of a request against the configured allowlist.
+//
+// A request without an Origin header has no origin to match, so this
+// reports false. Use it where an Origin is expected, such as Gorilla
+// WebSocket's CheckOrigin; the middleware itself still lets an
+// origin-less request through.
 func (c *Cors) OriginAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	allowed, _ := c.isOriginAllowed(r, origin)
@@ -467,17 +482,12 @@ func (c *Cors) isOriginAllowed(r *http.Request, origin string) (allowed bool, va
 		return true, nil
 	}
 	origin = strings.ToLower(origin)
-	for _, o := range c.allowedOrigins {
-		if o == origin {
-			return true, nil
-		}
+	if slices.Contains(c.allowedOrigins, origin) {
+		return true, nil
 	}
-	for _, w := range c.allowedWOrigins {
-		if w.match(origin) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return slices.ContainsFunc(c.allowedWOrigins, func(w wildcard) bool {
+		return w.match(origin)
+	}), nil
 }
 
 // isMethodAllowed checks if a given method can be used as part of a cross-domain request
@@ -491,10 +501,5 @@ func (c *Cors) isMethodAllowed(method string) bool {
 		// Always allow preflight requests
 		return true
 	}
-	for _, m := range c.allowedMethods {
-		if m == method {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.allowedMethods, method)
 }

@@ -1,4 +1,3 @@
-// adapted from github.com/jub0bs/cors
 package internal
 
 import (
@@ -180,22 +179,4 @@ func trimRightOWS(s string, n int) (string, bool) {
 		i++
 	}
 	return s, true
-}
-
-// TODO: when updating go directive to 1.21 or later,
-// use min builtin instead.
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// TODO: when updating go directive to 1.21 or later,
-// use max builtin instead.
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
